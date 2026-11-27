@@ -56,7 +56,7 @@ cd /workspace/103/frontend
 
 生产构建：`npm run build`（产物在 `frontend/dist`，已验证构建成功）。
 
-### 2.3 一键端到端验收（六场景 + 附加核对，92 条断言）
+### 2.3 一键端到端验收（收运/重量/回执 8 组 + 错装补救 4 组，共 169 条断言）
 
 先保证后端在 `127.0.0.1:8080` 运行，然后：
 
@@ -69,7 +69,7 @@ node /workspace/103/verify/run.mjs http://127.0.0.1:5173
 脚本与界面里的 **「验收自检」页共用同一份** `frontend/src/verify/scenarios.mjs`
 （纯 ESM、零依赖，浏览器和 Node 都能跑）。每次运行先 `POST /api/dev/reset` 重建基线，可重复执行。
 
-**最近一次实际运行结果：`场景 8/8 通过；断言 92/92 通过；ALL_DONE: true`**（分别对 8080 直连与 5173 代理各跑过一次）。
+**最近一次实际运行结果：`场景 12/12 通过；断言 169/169 通过；ALL_DONE: true`**（对 8080 直连与 5173 代理各跑过一次）。
 
 也可以登录任意账号后进入顶部 **「验收自检」** 页，点击按钮在浏览器中查看每条断言。
 
@@ -87,6 +87,7 @@ node /workspace/103/verify/run.mjs http://127.0.0.1:5173
 | 收运员（资质暂停机构） | `shunda01` | `123456` | 钱顺 · 顺达收运队 |
 | 处置厂核实员 | `plant01` | `123456` | 陈实 · 绿源处置厂 |
 | 处置车间 | `plant02` | `123456` | 林工 |
+| 无资格厂核实员 | `plant03` | `123456` | 赵恒 · 恒盛处置厂（本厂无医废类别服务资格） |
 | 管理员 | `admin` | `admin123` | 演示环境管理 |
 
 登录页可直接点账号卡片一键登录。公开追踪与 `/api/track/**` 无需登录。
@@ -100,8 +101,10 @@ node /workspace/103/verify/run.mjs http://127.0.0.1:5173
 - **收运端**：选车建单、扫码识别、连续扫封口码/箱 QR；交接单详情内逐箱录入复称、组织封托与合托毛重、扫箱入托；提交医院；到厂登记；签收后取回空箱。
 - **处置厂端**：到厂逐箱核实称（自动算差挂案）、资质/封条核验、实接（保管转厂）、厂内待核、逐箱补称与差异结案、签收；组批 → 处置设备模拟执行 → 签发完成回执；回执撤回/丢失模拟与复核任务办结。
 - **差异中心**：全部差异案件、处理方式与跳转办理。
+- **错装补救**：错装归属核实案件列表/详情；四方分方证据与换版、核实袋码-机构关系、两条补救路径
+  （原封转运重交 / 厂内责任更正）、混箱安全分离、批准与撤回、工厂再接收、事故文书、冻结与结清全流程。
 - **模拟器**：4 台称重仪读数注入/读取、2 台处置设备、回执撤回/丢失、基线重置。
-- **验收自检**：浏览器内运行 8 组场景并展开每条断言。
+- **验收自检**：浏览器内运行 12 组场景（含 4 组错装补救）并展开每条断言。
 - **虚构机构**：三类机构、证照有效期/状态、车辆、类别与规则。
 
 ---
@@ -170,11 +173,39 @@ node /workspace/103/verify/run.mjs http://127.0.0.1:5173
 直接开新轮返回 `409 BOX_PENDING_CLEANING`。清洁/检查并填入清洁后皮重 `/boxes/{code}/clean` 后才
 `AVAILABLE_CLEAN`，下一次开轮得到 R2，旧 `Cx#R1` 扫码领新袋返回 `OLD_ROUND_QR`。
 
+### 5.7 错装归属核实与补救（处置厂未开包发现误挂联单）
+
+不能直接把机构编号改成 A 就当交接正确，必须走 `misload_cases` 案件：
+
+- **建案即冻结**：仅受理保管方为处置厂、尚未开包的箱；建案后箱置 `MISLOAD_FROZEN`，
+  签收/组批处置被 `MISLOAD_PACKAGE_FROZEN` 拦截。主张机构与联单登记机构相同返回 `SAME_ORG_NO_MISLOAD`；
+  同一袋码被两案认领返回 `MISLOAD_BAG_ALREADY_CLAIMED`；**不凭机构重量接近自动认领**。
+- **四方分方证据**：A、B、承运方、处置厂各自保存本方原交接/封口照片/来源材料（`misload_evidences`，互不覆盖）；
+  签署中封口证据可换版，旧版置 `SUPERSEDED` 留痕，不能替换他方证据（`EVIDENCE_PARTY_MISMATCH`）。
+  四方证据不齐时核实返回 `EVIDENCE_INCOMPLETE`，包件继续冻结。
+- **核实员确认袋码-机构关系**：输出 `SINGLE_A / MIXED_A_B / CONFLICT`。封口不完整或来源材料矛盾 →
+  `evidence_sufficient=false`、案件 `FROZEN`，不能选补救；混箱无安全分离批准办法保持待处理，
+  系统不凭空拆两箱（`MIXED_NO_SAFE_SEPARATION`）。
+- **两条补救路径（同一份完整证据都允许）**：
+  - **原封转运重交 `TRANSFER_REHAND`**：原封转往 A 指定合格中转点，重交单 `RH-` 对应明确物理移动
+    （离厂→在途→到点两段运输留痕）；中转点须接收许可有效、类别适配、容量足够，否则
+    `TRANSFER_POINT_PERMIT_INVALID / CATEGORY_MISMATCH / CAPACITY_FULL`，不能转回普通科室或未许可地点。
+    责任代价：多两段运输与等待。旧司机重复/迟到退回回执被 `DUPLICATE_RETURN_RECEIPT / REHANDOVER_ALREADY_RECEIVED` 拒收。
+  - **厂内责任更正 `ON_SITE_CORRECTION`**：不搬动实物；A 确认当前委托、B 确认被解除责任范围、
+    工厂确认厂内保管、承运方另确认历史运送说明（口径缺关键字 `SCOPE_NOTE_CONTENT_INVALID`）。
+    换发领取依据 `WR-`，**A 的新委托只接管对应 A 袋码，箱内 B 袋不一并改归**。
+    本厂不具备该类别有效服务资格（`plant_category_qual`）时不得现场更正（`PLANT_QUALIFICATION_MISSING`）。
+- **原 B 交接不删除**：旧委托置 `CORRECTED_STOPPED`（停止新动作、行保留），联单时间线记
+  `MANDATE_CORRECTION_REFERENCED` 标明被哪次案件引用；厂内更正后须工厂再接收（`reaccept`）解冻才能结清。
+- **已入处置后发现错误**：只能 `incident` 事故与文书纠正（`SG-`），任何转运/更正请求恒为
+  `MISLOAD_ALREADY_DISPOSED`，不能生成原封转运成功。
+- B 可在执行前 `withdraw` 撤回同意（批准不齐 `APPROVAL_INCOMPLETE`），撤回后需重新批准方可办理。
+
 ---
 
-## 6. 六个规定验证场景 ↔ 自动断言
+## 6. 规定验证场景 ↔ 自动断言
 
-`verify/scenarios.mjs`（Node 与浏览器共用）实际通过的 8 组、92 条断言覆盖：
+`verify/scenarios.mjs`（Node 与浏览器共用）实际通过的 12 组、169 条断言覆盖：
 
 1. **two-receivers 两人收同一箱**：两收运员各建单扫码 → 并发医院确认 → 恰好一成一 409；
    追踪保管人=成功单收运员；箱只有一条交车事件；失败单可取消；下一步=登记到厂。
@@ -190,6 +221,19 @@ node /workspace/103/verify/run.mjs http://127.0.0.1:5173
 7. **weight-routes-example（附加）**：C1/C2/P1 孪生数据验证题例——逐箱 2 次称量得 8/12，合托 1 次称量 29−5−4=20，
    两路均 20、基准不同、合托路无分箱证据、不重复累计。
 8. **container-lifecycle（附加）**：签收→空箱 PENDING_CLEANING→不能直接开轮→清洁称皮→R2→旧 QR `OLD_ROUND_QR`、新 QR 可领袋。
+9. **misload-single-a-correction 单一 A 来源箱·厂内更正**：建案即冻结、两案认领同袋 409、同机构建案 400、
+   冻结期签收 409；四方补证（含封口证据换版 SUPERSEDED、替换他方证据 403）；核实 SINGLE_A；
+   批准口径校验；B 撤回→执行 409→重批；厂内更正换发 `WR-` 且只接管 A 袋、旧委托 `CORRECTED_STOPPED`；
+   再接收解冻后才能结清；原 B 交车事件与更正引用均保留。
+10. **misload-transfer-rehand 原封转运重交**：许可暂停/容量不足中转点被 409；批准未齐不能离厂；
+    两段运输后实际位置=中转点；旧司机重复回执 `DUPLICATE_RETURN_RECEIPT`、接收后迟到回执
+    `REHANDOVER_ALREADY_RECEIVED`；中转点容量占用；时间线含离厂+到点两段物理移动。
+11. **misload-mixed-and-conflict A/B 混箱与材料矛盾**：混箱无安全分离办法 `MIXED_NO_SAFE_SEPARATION` 不凭空拆箱，
+    批准分离后新委托仅接管 A 袋、B 袋仍归 B；材料矛盾案 `CONFLICT/FROZEN`、证据不足不能选补救、
+    袋归属不被自动认领、下一步指向医院补证。
+12. **misload-disposed-and-qualification 已处置事故与无资格厂**：已处置只能事故文书（`SG-`），
+    转运/更正恒 `MISLOAD_ALREADY_DISPOSED`；FW-MED 资格暂停厂现场更正 `PLANT_QUALIFICATION_MISSING`；
+    综合核对实际位置（PLANT）、当前合法委托（原 B ACTIVE 未被改写）、历史交车事件唯一、仍冻结、办理方下一步。
 
 ---
 
@@ -204,7 +248,7 @@ node /workspace/103/verify/run.mjs http://127.0.0.1:5173
 │   └── src/main/
 │       ├── resources/schema.sql, application.yml
 │       └── java/com/medwaste/{auth,common,container,manifest,weight,discrepancy,
-│                              disposal,custody,track,sim,seed,web}
+│                              misload,disposal,custody,track,sim,seed,web}
 └── frontend/                   # Vue3 + Vite + Element Plus
     ├── Dockerfile  nginx.conf  .npmrc
     └── src/{pages,components,verify/scenarios.mjs,api.js,router.js}
@@ -217,7 +261,8 @@ node /workspace/103/verify/run.mjs http://127.0.0.1:5173
 - 交接：`/manifests`、`/manifests/{code}/scan|submit|handover|arrive|intake|sign|cancel|return-empties|return-to-transit|plant-weigh|pallet-load`
 - 称重：`/weighing/handover-box|pallet`、`/weighing/{id}/confirm|revise`、`/pallet-loads/{id}/scan`、`/discrepancies/{code}/supplement-weigh|resolve`
 - 处置：`/disposal-batches`、`/disposal-batches/{code}/perform|issue-receipt`、`/receipts/{code}/withdraw|lose`、`/review-tasks/{code}/handle`
-- 公开：`GET /track/{code}`、`GET /track/open-discrepancies`
+- 错装补救：`/misload/transfer-points`、`/misload/cases`、`/misload/cases/{code}/evidence|verify|remedy|approve|withdraw|separation|depart|arrive-point|execute-correction|reaccept|incident|close|cancel`、`/misload/rehandovers/{rhCode}/return-receipt`
+- 公开：`GET /track/{code}`（支持 `ML-` 案件号）、`GET /track/open-discrepancies`
 - 模拟/开发：`GET/PATCH /sim/scales[/{code}]`、`GET /sim/scales/{code}/read`、`/sim/disposal-devices`、`POST /dev/reset`
 
 本项目为全栈应用，按题目说明不强制提供 Swagger/OpenAPI UI；以上接口可直接由界面或 `verify/run.mjs` 对照调用。
@@ -228,9 +273,9 @@ node /workspace/103/verify/run.mjs http://127.0.0.1:5173
 
 在交付容器内实际执行并通过：
 
-- `mvn compile` 通过；`mvn -B package -DskipTests` 生成 `target/medwaste-backend.jar`（约 24.9 MB），并用 JDK25 `java -jar` 实际启动验证。
-- `npm install` 成功（需用项目 `.npmrc` 的项目内缓存规避家目录缓存 EACCES）；`npm run build` 成功；`npm run dev` 启动 Vite 6 且所有页面 SFC 经 Vite 转译均 200，`/api` 代理健康检查通过。
-- PostgreSQL 18（127.0.0.1:5432/ccdev）连接正常，`schema.sql` 自动建表、播种成功。
-- `node verify/run.mjs http://127.0.0.1:8080` 与 `… http://127.0.0.1:5173` 均为 **8/8 场景、92/92 断言通过，ALL_DONE: true**；打包 jar 在 8081 端口同样跑过一遍 92/92。
-- 用 Vite `ssrLoadModule + renderToString` 对全部 10 个路由做了渲染冒烟，所有页面 setup/模板渲染无异常（临时脚本未保留在交付物中）。
-- 未执行项：本容器没有 docker CLI/守护进程，故未实际 `docker compose build/up`；未使用真实浏览器做像素级点击（环境无可用无头浏览器），UI 经生产构建、Vite 转译、SSR 渲染冒烟与接口联调验证。
+- `mvn compile` 通过；`mvn -B clean package -DskipTests` 生成 `target/medwaste-backend.jar`（约 24.9 MB），并用 JDK25 `java -jar --server.port=8081` 实际启动验证。
+- `npm install` 成功（用项目 `.npmrc` 的项目内缓存规避家目录缓存 EACCES）；`npm run build` 成功（含新 `Misload.vue`）；`npm run dev` 启动 Vite 6，经 dev server 逐个请求全部 11 个页面 SFC 与 `router.js/api.js/scenarios.mjs` 均返回 200，`/api` 代理健康检查通过。
+- PostgreSQL 18（127.0.0.1:5432/ccdev）连接正常，`schema.sql` 自动建表（含错装 8 张新表）、播种成功（新增第二处置厂、A 指定中转点、工厂类别资格、plant03 账号）。
+- `node verify/run.mjs http://127.0.0.1:8080`、`… http://127.0.0.1:5173`（Vite 代理）与打包 jar 的 `… http://127.0.0.1:8081` 三条链路均为 **12/12 场景、169/169 断言通过，ALL_DONE: true**。
+- 错装补救另用临时编排脚本对厂内更正、原封转运、A/B 混箱、材料矛盾、已处置事故、无资格厂、重复/迟到回执、封口证据换版、B 撤回、两案认领同袋等分支做过接口级冒烟（临时脚本未保留在交付物中，规则已全部固化进 `scenarios.mjs`）。
+- 未执行项：本容器没有 docker CLI/守护进程，故未实际 `docker compose build/up`；未使用真实浏览器做像素级点击（环境无可用无头浏览器），UI 经生产构建、Vite 模块转译 200 与 169 条接口断言联调验证。

@@ -3,11 +3,13 @@
 // 纯 ESM、零依赖，使用全局 fetch（Node >=18 / 现代浏览器）。
 
 export const DEMO_ACCOUNTS = [
-  { username: 'hospital01', password: '123456', label: '医院交接员·王敏' },
+  { username: 'hospital01', password: '123456', label: '医院交接员·王敏（仁和/B）' },
   { username: 'hospital02', password: '123456', label: '医院交接员·周岚' },
+  { username: 'kangning01', password: '123456', label: '康宁医院·吴医生（来源/A）' },
   { username: 'transport01', password: '123456', label: '收运员·张强' },
   { username: 'transport02', password: '123456', label: '收运员·李娜' },
   { username: 'plant01', password: '123456', label: '处置厂核实员·陈实' },
+  { username: 'plant03', password: '123456', label: '恒盛厂·赵恒（无类别资格）' },
   { username: 'admin', password: 'admin123', label: '管理员' }
 ]
 
@@ -95,6 +97,59 @@ async function signedSingleBox(H, tag, gross = 10) {
     { qualOk: true, sealOk: true, note: '资质、封条、重量正常' }), '实接')
   must(await H.U.p.post(`/api/manifests/${m.code}/sign`, { note: '同意签收' }), '签收')
   return { ...b, manifestCode: m.code, plantWeigh: pw }
+}
+
+// ---------- 错装案件复用编排 ----------
+
+// 造一个已实接到厂（保管=处置厂、未签收）的多袋箱，袋均为指定类别
+async function plantBox(H, tag, seals, cat = 'FW-INF') {
+  const code = `ML${tag}${H.R}`.slice(0, 18)
+  const qr = `${code}#R1`
+  must(await H.U.h.post('/api/boxes', { code }), '建箱')
+  must(await H.U.h.post(`/api/boxes/${code}/rounds`, { actualTareKg: 2, deviceCode: 'SC-H1' }), '开始轮次')
+  for (const seal of seals) {
+    must(await H.U.h.post('/api/bags', { sealCode: seal, categoryCode: cat }), '建袋')
+    must(await H.U.h.post('/api/scan/claim-bag', { boxQr: qr, sealCode: seal }), '袋入清单')
+  }
+  const detail = must(await H.U.h.get(`/api/boxes/${code}`), '查箱')
+  const gross = 10 + seals.length
+  must(await H.U.h.post(`/api/box-rounds/${detail.currentRound.id}/seal`,
+    { grossKg: gross, deviceCode: 'SC-H1' }), '封箱')
+  const m = must(await H.U.t1.post('/api/manifests', { vehicleCode: 'X-A1201' }), '建交接单')
+  must(await H.U.t1.post(`/api/manifests/${m.code}/scan`, { scanCode: qr }), '扫码入单')
+  await handoverBoxWeight(H, m.code, qr, gross)
+  must(await H.U.h.post(`/api/manifests/${m.code}/handover`, {}), '医院确认交车')
+  must(await H.U.t1.post(`/api/manifests/${m.code}/arrive`, {}), '到厂登记')
+  must(await H.U.p.post(`/api/manifests/${m.code}/plant-weigh`,
+    { readings: [{ boxQr: qr, grossKg: gross, deviceCode: 'SC-P1' }] }), '到厂核实称')
+  must(await H.U.p.post(`/api/manifests/${m.code}/intake`,
+    { qualOk: true, sealOk: true, note: '错装核实前置：实接到厂' }), '实接')
+  return { code, qr, seals, manifestCode: m.code }
+}
+
+// 四方分别提交本方证据
+async function misloadEvidence(H, caseCode) {
+  const ev = [
+    [H.U.kn, 'HOSPITAL_A'], [H.U.h, 'HOSPITAL_B'], [H.U.t1, 'TRANSPORTER'], [H.U.p, 'PLANT']
+  ]
+  for (const [cli, party] of ev) {
+    must(await cli.post(`/api/misload/cases/${caseCode}/evidence`,
+      { ownerParty: party, evidenceType: 'ORIGINAL_HANDOVER', title: `${party}原交接/封口/来源材料`, contentNote: '虚构证据' }), `${party}证据`)
+  }
+}
+
+// 四方批准，厂内更正路径口径含各自法定关键字
+async function misloadApprove(H, caseCode, prefix) {
+  const scope = {
+    HOSPITAL_A: `${prefix}A确认当前委托仅接管对应袋码`,
+    HOSPITAL_B: `${prefix}B确认解除对应袋码责任范围，原交接保留`,
+    TRANSPORTER: `${prefix}承运方确认历史运送车次路线说明`,
+    PLANT: `${prefix}工厂确认厂内保管与更正后再接收`
+  }
+  for (const [cli, party] of [[H.U.kn, 'HOSPITAL_A'], [H.U.h, 'HOSPITAL_B'], [H.U.t1, 'TRANSPORTER'], [H.U.p, 'PLANT']]) {
+    must(await cli.post(`/api/misload/cases/${caseCode}/approve`,
+      { party, scopeNote: scope[party] }), `${party}批准`)
+  }
 }
 
 // ---------- 场景定义 ----------
@@ -456,6 +511,296 @@ const SCENARIOS = [
         { boxQr: `${b.code}#R2`, sealCode: newSeal })
       H.check(newQr.ok, '用本轮 QR（' + b.code + '#R2）可正常领取新袋', newQr.data?.message ?? '')
     }
+  },
+
+  {
+    id: 'misload-single-a-correction',
+    title: '错装·单一A来源箱：四方补证→核实→厂内责任更正换发委托，原B交接保留、B可撤回、结清解冻',
+    async run(H) {
+      const seal = `ML9-${H.R}`
+      const b = await plantBox(H, 'S9', [seal])
+      // 建案即冻结；不能改个编号当交接正确
+      const mc = must(await H.U.p.post('/api/misload/cases',
+        { boxCode: b.code, claimedOrgCode: 'YY-KN', description: '康宁袋误挂仁和联单' }), '建错装案')
+      H.eq(mc.status, 'OPEN', '建案后状态 OPEN')
+      H.eq(mc.frozen, true, '建案即刻冻结后续处置')
+      const dup = await H.U.p.post('/api/misload/cases', { boxCode: b.code, claimedOrgCode: 'YY-KN' })
+      H.eq(dup.status, 409, '两案同时认领同袋被拒绝')
+      H.eq(dup.data?.code, 'MISLOAD_BAG_ALREADY_CLAIMED', '错误码 MISLOAD_BAG_ALREADY_CLAIMED')
+      const sameOrg = await H.U.p.post('/api/misload/cases', { boxCode: b.code, claimedOrgCode: 'YY-RH' })
+      H.eq(sameOrg.status, 400, '主张机构=联单机构不构成错装')
+      H.eq(sameOrg.data?.code, 'SAME_ORG_NO_MISLOAD', '错误码 SAME_ORG_NO_MISLOAD')
+      const signFrozen = await H.U.p.post(`/api/manifests/${b.manifestCode}/sign`, {})
+      H.eq(signFrozen.status, 409, '冻结期间签收被拦截')
+      H.eq(signFrozen.data?.code, 'MISLOAD_PACKAGE_FROZEN', '错误码 MISLOAD_PACKAGE_FROZEN')
+
+      // 证据不足不能核实
+      const earlyVerify = await H.U.p.post(`/api/misload/cases/${mc.code}/verify`,
+        { sealIntact: true, bags: [{ sealCode: seal, actualOrgCode: 'YY-KN', sourceConfirmed: true }] })
+      H.eq(earlyVerify.status, 409, '四方证据不齐时核实被拒绝')
+      H.eq(earlyVerify.data?.code, 'EVIDENCE_INCOMPLETE', '错误码 EVIDENCE_INCOMPLETE')
+
+      await misloadEvidence(H, mc.code)
+      // 签署中封口证据更换：旧版 SUPERSEDED 留痕，且不能替换他方证据
+      let detail = must(await H.U.p.get(`/api/misload/cases/${mc.code}`), '查案件')
+      const plantEv = detail.evidences.find(e => e.ownerParty === 'PLANT')
+      const replaced = must(await H.U.p.post(`/api/misload/cases/${mc.code}/evidence`, {
+        ownerParty: 'PLANT', evidenceType: 'SEAL_PHOTO_REPLACEMENT', title: '签署中更换的封口照片',
+        supersedesCode: plantEv.code
+      }), '换版封口证据')
+      const oldEv = replaced.evidences.find(e => e.code === plantEv.code)
+      H.eq(oldEv.status, 'SUPERSEDED', '被换版的旧封口证据保留为 SUPERSEDED')
+      const aEv = replaced.evidences.find(e => e.ownerParty === 'HOSPITAL_A').code
+      const cross = await H.U.p.post(`/api/misload/cases/${mc.code}/evidence`,
+        { ownerParty: 'PLANT', evidenceType: 'OTHER', title: 'x', supersedesCode: aEv })
+      H.eq(cross.status, 403, '不能替换其他当事方保存的证据')
+      H.eq(cross.data?.code, 'EVIDENCE_PARTY_MISMATCH', '错误码 EVIDENCE_PARTY_MISMATCH')
+
+      const v = must(await H.U.p.post(`/api/misload/cases/${mc.code}/verify`, {
+        sealIntact: true,
+        bags: [{ sealCode: seal, actualOrgCode: 'YY-KN', sourceConfirmed: true, conflict: false }],
+        note: '袋码与康宁来源材料一致'
+      }), '核实')
+      H.eq(v.composition, 'SINGLE_A', '核实为单一 A 来源箱')
+      H.eq(v.evidenceSufficient, true, '证据充分')
+      H.eq(v.eligibility.plantCategoryQualified, true, '绿源厂具备 FW-INF 类别服务资格')
+
+      must(await H.U.p.post(`/api/misload/cases/${mc.code}/remedy`, {
+        remedyType: 'ON_SITE_CORRECTION',
+        currentMandateNote: 'A确认当前委托仅接管对应袋码',
+        releasedScopeNote: 'B确认解除对应袋码责任范围',
+        plantCustodyNote: '工厂确认厂内保管',
+        transportHistoryNote: '承运方确认历史运送说明'
+      }), '选择厂内更正')
+      const badScope = await H.U.kn.post(`/api/misload/cases/${mc.code}/approve`,
+        { party: 'HOSPITAL_A', scopeNote: '随便签一下' })
+      H.eq(badScope.status, 400, '厂内更正 A 批准缺「委托」口径被拒绝')
+
+      await misloadApprove(H, mc.code, '厂内更正')
+      // B 撤回同意 → 执行被阻止 → 重新批准后才可办理
+      must(await H.U.h.post(`/api/misload/cases/${mc.code}/withdraw`,
+        { party: 'HOSPITAL_B', scopeNote: 'B临时撤回' }), 'B撤回同意')
+      const execDuringWithdraw = await H.U.p.post(`/api/misload/cases/${mc.code}/execute-correction`, {})
+      H.eq(execDuringWithdraw.status, 409, 'B撤回后四方批准不齐，不能执行更正')
+      H.eq(execDuringWithdraw.data?.code, 'APPROVAL_INCOMPLETE', '错误码 APPROVAL_INCOMPLETE')
+      must(await H.U.h.post(`/api/misload/cases/${mc.code}/approve`,
+        { party: 'HOSPITAL_B', scopeNote: 'B重新确认解除对应袋码责任范围，原交接保留' }), 'B重新批准')
+
+      const corrected = must(await H.U.p.post(`/api/misload/cases/${mc.code}/execute-correction`, {}), '厂内更正')
+      H.eq(corrected.status, 'CORRECTED', '厂内更正完成')
+      H.check(!!corrected.newMandateCode, '换发新领取依据/委托号 ' + corrected.newMandateCode)
+      H.deepEq(corrected.reissues[0].bagSealCodes, [seal], 'A 新委托只接管对应袋码')
+      const bag = must(await H.U.h.get(`/api/bags/${seal}`), '查袋归属')
+      H.eq(bag.hospitalOrgId, 2, '袋归属更正为康宁医院（机构 id=2）')
+      const md = must(await H.U.p.get(`/api/manifests/${b.manifestCode}`), '查原B联单')
+      H.eq(md.mandate.status, 'CORRECTED_STOPPED', '旧 B 委托停止新动作但行保留')
+
+      const closeEarly = await H.U.p.post(`/api/misload/cases/${mc.code}/close`, { note: 'x' })
+      H.eq(closeEarly.status, 409, '未工厂再接收不能结清')
+      H.eq(closeEarly.data?.code, 'REACCEPT_REQUIRED', '错误码 REACCEPT_REQUIRED')
+      must(await H.U.p.post(`/api/misload/cases/${mc.code}/reaccept`, { note: '更正后再接收' }), '工厂再接收')
+      const boxAfter = must(await H.U.h.get(`/api/boxes/${b.code}`), '查箱解冻')
+      H.check(boxAfter.status !== 'MISLOAD_FROZEN', '再接收后解除冻结，实际状态 ' + boxAfter.status)
+      must(await H.U.p.post(`/api/misload/cases/${mc.code}/close`, { note: '厂内更正路径结清' }), '结清')
+
+      // 原 B 交接不删除：时间线仍含原始交车事件与更正引用（联单追踪汇集箱+单事件）
+      const tr = must(await H.U.pub.get(`/api/track/${b.manifestCode}`), '公开追踪联单')
+      const actions = tr.timeline.map(e => e.action)
+      H.check(actions.includes('CUSTODY_HANDOVER'), '原 B 交接交车事件保留不删')
+      H.check(actions.includes('MANDATE_CORRECTION_REFERENCED'), '原交接标明被更正案件引用')
+      H.check(actions.includes('MISLOAD_CORRECTED'), '留有厂内更正事件')
+      const boxTr = must(await H.U.pub.get(`/api/track/${b.code}`), '公开追踪箱')
+      H.eq(boxTr.misloadFrozen, false, '结清再接收后箱不再冻结')
+    }
+  },
+
+  {
+    id: 'misload-transfer-rehand',
+    title: '错装·原封转运重交：中转点许可/容量校验、两段运输物理移动、重复/迟到退回回执拒收',
+    async run(H) {
+      const seal = `ML10-${H.R}`
+      const b = await plantBox(H, 'T10', [seal])
+      const mc = must(await H.U.p.post('/api/misload/cases', { boxCode: b.code, claimedOrgCode: 'YY-KN' }), '建案')
+      await misloadEvidence(H, mc.code)
+      must(await H.U.p.post(`/api/misload/cases/${mc.code}/verify`, {
+        sealIntact: true,
+        bags: [{ sealCode: seal, actualOrgCode: 'YY-KN', sourceConfirmed: true, conflict: false }]
+      }), '核实')
+
+      // 随题资料：只能转 A 指定且许可有效、类别适配、容量足够的中转点
+      const suspended = await H.U.p.post(`/api/misload/cases/${mc.code}/remedy`,
+        { remedyType: 'TRANSFER_REHAND', transferPointCode: 'ZD-OLD01' })
+      H.eq(suspended.status, 409, '许可暂停中转点被拒绝')
+      H.eq(suspended.data?.code, 'TRANSFER_POINT_PERMIT_INVALID', '错误码 TRANSFER_POINT_PERMIT_INVALID')
+      const full = await H.U.p.post(`/api/misload/cases/${mc.code}/remedy`,
+        { remedyType: 'TRANSFER_REHAND', transferPointCode: 'ZD-FULL01' })
+      H.eq(full.status, 409, '容量不足中转点被拒绝')
+      H.eq(full.data?.code, 'TRANSFER_POINT_CAPACITY_FULL', '错误码 TRANSFER_POINT_CAPACITY_FULL')
+      must(await H.U.p.post(`/api/misload/cases/${mc.code}/remedy`,
+        { remedyType: 'TRANSFER_REHAND', transferPointCode: 'ZD-KN01' }), '选合格中转点')
+
+      const earlyDepart = await H.U.p.post(`/api/misload/cases/${mc.code}/depart`, { driverName: '张强' })
+      H.eq(earlyDepart.status, 409, '四方批准未齐不能离厂')
+      await misloadApprove(H, mc.code, '转运路径')
+      must(await H.U.p.post(`/api/misload/cases/${mc.code}/depart`, { driverName: '张强', note: '第一段运输' }), '原封离厂')
+      const inTransit = must(await H.U.h.get(`/api/boxes/${b.code}`), '查箱在途')
+      H.eq(inTransit.custodyParty, 'TRANSPORTER', '第一段运输后保管方=承运方')
+
+      const d = must(await H.U.p.get(`/api/misload/cases/${mc.code}`), '查重交单')
+      const rhCode = d.rehandovers[0].code
+      const r1 = await H.U.t1.post(`/api/misload/rehandovers/${rhCode}/return-receipt`,
+        { returnReceiptCode: `RCP-${H.R}-1`, driverName: '旧司机' })
+      H.check(r1.ok, '首次退回回执可登记')
+      const dup = await H.U.t1.post(`/api/misload/rehandovers/${rhCode}/return-receipt`,
+        { returnReceiptCode: `RCP-${H.R}-1`, driverName: '旧司机' })
+      H.eq(dup.status, 409, '旧司机重复退回回执被拒收')
+      H.eq(dup.data?.code, 'DUPLICATE_RETURN_RECEIPT', '错误码 DUPLICATE_RETURN_RECEIPT')
+
+      must(await H.U.p.post(`/api/misload/cases/${mc.code}/arrive-point`,
+        { receiverName: '中转点赵库管', returnReceiptCode: `RCP-${H.R}-2`, note: '原封接收入库' }), '中转点接收')
+      const atPoint = must(await H.U.h.get(`/api/boxes/${b.code}`), '查箱到点')
+      H.eq(atPoint.custodyParty, 'TRANSFER_POINT', '第二段运输后实际位置=A指定中转点')
+      const late = await H.U.t1.post(`/api/misload/rehandovers/${rhCode}/return-receipt`,
+        { returnReceiptCode: `RCP-${H.R}-LATE`, driverName: '旧司机' })
+      H.eq(late.status, 409, '接收后迟到的退回回执不再受理')
+      H.eq(late.data?.code, 'REHANDOVER_ALREADY_RECEIVED', '错误码 REHANDOVER_ALREADY_RECEIVED')
+
+      const points = must(await H.U.p.get('/api/misload/transfer-points'), '查中转点容量')
+      const tp = points.find(x => x.code === 'ZD-KN01')
+      H.check(Number(tp.usedKg) >= 120, '中转点登记容量占用，剩余 ' + tp.remainingKg + 'kg')
+      const closed = must(await H.U.p.post(`/api/misload/cases/${mc.code}/close`,
+        { note: '转运重交结清' }), '结清')
+      H.eq(closed.status, 'CLOSED', '转运路径案件结清')
+      const tr = must(await H.U.pub.get(`/api/track/${b.code}`), '公开追踪')
+      const seg = tr.timeline.filter(e => ['MISLOAD_TRANSIT_OUT', 'MISLOAD_REHANDED'].includes(e.action))
+      H.eq(seg.length, 2, '时间线记录两段运输物理移动（离厂+到点）')
+    }
+  },
+
+  {
+    id: 'misload-mixed-and-conflict',
+    title: '错装·A/B混箱不得凭空拆箱（安全分离后仅改A袋）；来源材料矛盾保持冻结不自动认领',
+    async run(H) {
+      // ---- A/B 混箱 ----
+      const sealA = `ML11A-${H.R}`, sealB = `ML11B-${H.R}`
+      const b = await plantBox(H, 'M11', [sealA, sealB])
+      const mc = must(await H.U.p.post('/api/misload/cases', { boxCode: b.code, claimedOrgCode: 'YY-KN' }), '混箱建案')
+      await misloadEvidence(H, mc.code)
+      must(await H.U.p.post(`/api/misload/cases/${mc.code}/verify`, {
+        sealIntact: true,
+        bags: [
+          { sealCode: sealA, actualOrgCode: 'YY-KN', sourceConfirmed: true, conflict: false },
+          { sealCode: sealB, actualOrgCode: 'YY-RH', sourceConfirmed: true, conflict: false }
+        ]
+      }), '混箱核实')
+      const d = must(await H.U.p.get(`/api/misload/cases/${mc.code}`), '查混箱案')
+      H.eq(d.composition, 'MIXED_A_B', '核实为 A/B 混箱')
+      must(await H.U.p.post(`/api/misload/cases/${mc.code}/remedy`, { remedyType: 'ON_SITE_CORRECTION' }), '选厂内更正')
+      await misloadApprove(H, mc.code, '混箱')
+      const noSep = await H.U.p.post(`/api/misload/cases/${mc.code}/execute-correction`, {})
+      H.eq(noSep.status, 409, '无可安全分离批准办法时保持待处理')
+      H.eq(noSep.data?.code, 'MIXED_NO_SAFE_SEPARATION', '错误码 MIXED_NO_SAFE_SEPARATION，不能凭空拆两箱')
+      must(await H.U.p.post(`/api/misload/cases/${mc.code}/separation`, {
+        method: '无菌隔离区逐袋扫码分装两个合规容器，双人复核录像', note: '经四方批准'
+      }), '安全分离批准')
+      const corrected = must(await H.U.p.post(`/api/misload/cases/${mc.code}/execute-correction`, {}), '分离后更正')
+      H.deepEq(corrected.reissues[0].bagSealCodes, [sealA], '新委托只接管 A 袋，B 袋不一并改归')
+      const bagB = must(await H.U.h.get(`/api/bags/${sealB}`), '查B袋')
+      H.eq(bagB.hospitalOrgId, 1, '箱内 B 来源袋仍归仁和（机构 id=1），未被裹挟改归')
+      must(await H.U.p.post(`/api/misload/cases/${mc.code}/reaccept`, {}), '再接收')
+      must(await H.U.p.post(`/api/misload/cases/${mc.code}/close`, { note: '混箱分离结清' }), '混箱结清')
+
+      // ---- 来源材料矛盾：证据不足，冻结且不自动认领 ----
+      const sealC = `ML11C-${H.R}`
+      const b2 = await plantBox(H, 'C11', [sealC])
+      const mc2 = must(await H.U.p.post('/api/misload/cases', { boxCode: b2.code, claimedOrgCode: 'YY-KN' }), '矛盾建案')
+      await misloadEvidence(H, mc2.code)
+      must(await H.U.p.post(`/api/misload/cases/${mc2.code}/verify`, {
+        sealIntact: true,
+        bags: [{ sealCode: sealC, actualOrgCode: 'YY-KN', sourceConfirmed: false, conflict: true, note: 'A/B来源材料互相矛盾' }]
+      }), '矛盾核实')
+      const d2 = must(await H.U.p.get(`/api/misload/cases/${mc2.code}`), '查矛盾案')
+      H.eq(d2.composition, 'CONFLICT', '核实为来源材料矛盾')
+      H.eq(d2.status, 'FROZEN', '证据不足案件保持冻结')
+      H.eq(d2.evidenceSufficient, false, '证据不充分')
+      const choose = await H.U.p.post(`/api/misload/cases/${mc2.code}/remedy`, { remedyType: 'ON_SITE_CORRECTION' })
+      H.check([409].includes(choose.status), '证据不足不能选择补救方式')
+      const box2 = must(await H.U.h.get(`/api/boxes/${b2.code}`), '查矛盾箱')
+      H.eq(box2.status, 'MISLOAD_FROZEN', '矛盾包仍处冻结，等待哪一方继续补证')
+      const bagC = must(await H.U.h.get(`/api/bags/${sealC}`), '查矛盾袋')
+      H.eq(bagC.hospitalOrgId, 1, '未凭机构重量接近自动认领，袋归属维持原登记，等待补证')
+      const conflictTr = must(await H.U.pub.get(`/api/track/${b2.code}`), '公开追踪矛盾冻结包')
+      const conflictRoles = conflictTr.nextSteps.map(s => s.roleLabel).join('|')
+      H.check(conflictRoles.includes('医院'), '证据不足案下一步明确需要 A/B 医院继续补证：' + conflictRoles)
+      H.check(conflictTr.nextSteps.some(s => s.code === 'MISLOAD_VERIFY'), '下一步含处置厂核实项，补证后可重新核实')
+    }
+  },
+
+  {
+    id: 'misload-disposed-and-qualification',
+    title: '错装·已入处置只能事故文书纠正；无类别资格厂不得现场更正；核对位置/委托/历史责任/冻结/办理方',
+    async run(H) {
+      // ---- 已处置后发现归属错误 ----
+      const b = await signedSingleBox(H, 'D12')
+      const bc = must(await H.U.p.post('/api/disposal-batches', { manifestCodes: [b.manifestCode] }), '组批')
+      must(await H.U.p.post(`/api/disposal-batches/${bc.code}/perform`,
+        { deviceCode: 'DISP-1', method: '高温蒸煮（虚构工艺）' }), '处置执行')
+      const mc = must(await H.U.p.post('/api/misload/cases', { boxCode: b.code, claimedOrgCode: 'YY-KN' }), '已处置建案')
+      await misloadEvidence(H, mc.code)
+      must(await H.U.p.post(`/api/misload/cases/${mc.code}/verify`, {
+        sealIntact: true,
+        bags: [{ sealCode: b.seal, actualOrgCode: 'YY-KN', sourceConfirmed: true, conflict: false }]
+      }), '核实')
+      const noTransfer = await H.U.p.post(`/api/misload/cases/${mc.code}/remedy`,
+        { remedyType: 'TRANSFER_REHAND', transferPointCode: 'ZD-KN01' })
+      H.eq(noTransfer.status, 409, '已处置不能原封转运')
+      H.eq(noTransfer.data?.code, 'MISLOAD_ALREADY_DISPOSED', '错误码 MISLOAD_ALREADY_DISPOSED')
+      const noCorrect = await H.U.p.post(`/api/misload/cases/${mc.code}/remedy`,
+        { remedyType: 'ON_SITE_CORRECTION' })
+      H.eq(noCorrect.status, 409, '已处置不能厂内更正')
+      H.eq(noCorrect.data?.code, 'MISLOAD_ALREADY_DISPOSED', '错误码 MISLOAD_ALREADY_DISPOSED')
+      const inc = must(await H.U.p.post(`/api/misload/cases/${mc.code}/incident`, {
+        documentNo: `SG-DOC-${H.R}`, description: '处置后发现归属错误，事故与文书纠正',
+        responsibleNote: '按虚构监管要求责任倒查'
+      }), '事故文书登记')
+      H.eq(inc.status, 'INCIDENT_DOCUMENTED', '进入事故与文书纠正')
+      H.check(inc.incidents[0].code.startsWith('SG-'), '生成事故号 ' + inc.incidents[0].code)
+      const stillNo = await H.U.p.post(`/api/misload/cases/${mc.code}/remedy`,
+        { remedyType: 'TRANSFER_REHAND', transferPointCode: 'ZD-KN01' })
+      H.eq(stillNo.data?.code, 'MISLOAD_ALREADY_DISPOSED', '事故后仍不能生成原封转运成功')
+      must(await H.U.p.post(`/api/misload/cases/${mc.code}/close`, { note: '事故文书结清' }), '事故案结清')
+      const boxAfterIncident = must(await H.U.h.get(`/api/boxes/${b.code}`), '查事故箱解冻')
+      H.eq(boxAfterIncident.status, 'PLANT_RECEIVED', '事故文书结清后解除冻结，恢复已签收箱状态可继续空箱取回')
+
+      // ---- 工厂类别服务资格暂停：不得纳入现场更正 ----
+      const seal = `ML12-${H.R}`
+      const b2 = await plantBox(H, 'Q12', [seal], 'FW-MED')
+      const mc2 = must(await H.U.p.post('/api/misload/cases', { boxCode: b2.code, claimedOrgCode: 'YY-KN' }), '资格案建案')
+      await misloadEvidence(H, mc2.code)
+      must(await H.U.p.post(`/api/misload/cases/${mc2.code}/verify`, {
+        sealIntact: true,
+        bags: [{ sealCode: seal, actualOrgCode: 'YY-KN', sourceConfirmed: true, conflict: false }]
+      }), '资格案核实')
+      const d2 = must(await H.U.p.get(`/api/misload/cases/${mc2.code}`), '查资格案')
+      H.eq(d2.eligibility.plantCategoryQualified, false, '本厂 FW-MED 服务资格暂停，预判不具备现场更正资格')
+      const noQual = await H.U.p.post(`/api/misload/cases/${mc2.code}/remedy`, { remedyType: 'ON_SITE_CORRECTION' })
+      H.eq(noQual.status, 409, '不具备处置资格的厂不能纳入现场更正')
+      H.eq(noQual.data?.code, 'PLANT_QUALIFICATION_MISSING', '错误码 PLANT_QUALIFICATION_MISSING')
+
+      // ---- 综合核对：实际位置、当前合法委托、历史责任、仍冻结、办理方 ----
+      const tr = must(await H.U.pub.get(`/api/track/${b2.code}`), '公开追踪冻结包')
+      H.eq(tr.custodian.party, 'PLANT', '冻结包实际位置仍在处置厂保管')
+      H.eq(tr.misloadFrozen, true, '公开可查该包仍冻结')
+      H.check(!!tr.misloadCaseCode, '追踪关联错装案件 ' + tr.misloadCaseCode)
+      const roleLabels = tr.nextSteps.map(s => s.roleLabel).join('|')
+      H.check(roleLabels.includes('处置厂'), '资格不足案下一步明确由处置厂继续办理（改合格中转点/转运）：' + roleLabels)
+      H.check(tr.nextSteps.length >= 2, '追踪给出多个可执行下一步而非空待办')
+      const md = must(await H.U.p.get(`/api/manifests/${b2.manifestCode}`), '查联单')
+      H.eq(md.mandate.status, 'ACTIVE', '当前合法委托仍为原 B 联单 ACTIVE（未被非法改写）')
+      const handoverEvents = (must(await H.U.h.get(`/api/boxes/${b2.code}`), '查箱历史')).custodyEvents
+        .filter(e => e.action === 'CUSTODY_HANDOVER')
+      H.eq(handoverEvents.length, 1, '历史交车责任事件唯一且保留，可追溯原 B 交接')
+    }
   }
 ]
 
@@ -480,9 +825,11 @@ export async function runVerification(options = {}) {
   const U = {
     h: client(base, tokens.hospital01),
     h2: client(base, tokens.hospital02),
+    kn: client(base, tokens.kangning01),
     t1: client(base, tokens.transport01),
     t2: client(base, tokens.transport02),
     p: client(base, tokens.plant01),
+    p3: client(base, tokens.plant03),
     admin: client(base, tokens.admin),
     pub: client(base, null)
   }

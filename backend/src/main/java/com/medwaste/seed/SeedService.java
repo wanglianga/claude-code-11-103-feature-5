@@ -36,7 +36,10 @@ public class SeedService implements ApplicationRunner {
                   mandates, plant_receipts, discrepancies, weight_records,
                   manifest_items, manifests, pallet_loads, pallets, box_rounds,
                   boxes, bags, box_returns, vehicles, qualifications, sim_devices,
-                  categories, app_users, orgs
+                  categories, app_users, orgs,
+                  misload_incidents, misload_rehandovers, misload_mandate_reissues,
+                  misload_actions, misload_approvals, misload_evidences, misload_cases,
+                  transfer_points, plant_category_qual
                 RESTART IDENTITY CASCADE
                 """);
         seed();
@@ -68,6 +71,7 @@ public class SeedService implements ApplicationRunner {
         long t1 = org("YS-AJ", "虚构市安捷医疗废物收运有限公司", "TRANSPORTER");
         long t2 = org("YS-SD", "虚构市顺达收运队（资质已暂停）", "TRANSPORTER");
         long p1 = org("CL-LY", "虚构市绿源医疗废物处置厂", "DISPOSAL");
+        long p2 = org("CL-HS", "虚构市恒盛处置厂（无医废类别服务资格·虚构）", "DISPOSAL");
 
         // ---------- 测试账号（密码统一 123456，admin 除外） ----------
         user("admin", "admin123", "系统管理员", "ADMIN", null, "演示环境管理");
@@ -79,6 +83,7 @@ public class SeedService implements ApplicationRunner {
         user("shunda01", "123456", "钱顺", "TRANSPORTER", t2, "收运员");
         user("plant01", "123456", "陈实", "PLANT", p1, "处置厂核实员");
         user("plant02", "123456", "林工", "PLANT", p1, "处置车间操作员");
+        user("plant03", "123456", "赵恒", "PLANT", p2, "恒盛处置厂核实员（本厂无类别服务资格）");
 
         // ---------- 虚构机构资质 ----------
         qual(h1, "YG-XK-2026-0001", "医疗机构执业许可证（虚构）", "全部虚构医废类别",
@@ -149,6 +154,36 @@ public class SeedService implements ApplicationRunner {
                     s, cat, h1);
             i++;
         }
+
+        // ---------- 错装补救：处置厂类别服务资格（恒盛厂 p2 故意无任何资格） ----------
+        db.insert("INSERT INTO plant_category_qual(plant_org_id,category_code,status,note) VALUES (?,?, 'VALID', ?)",
+                p1, "FW-INF", "绿源厂具备感染性废物厂内更正/处置服务资格（虚构）");
+        db.insert("INSERT INTO plant_category_qual(plant_org_id,category_code,status,note) VALUES (?,?, 'VALID', ?)",
+                p1, "FW-INJ", "绿源厂具备损伤性废物厂内更正/处置服务资格（虚构）");
+        db.insert("INSERT INTO plant_category_qual(plant_org_id,category_code,status,note) VALUES (?,?, 'SUSPENDED', ?)",
+                p1, "FW-MED", "药物性废物服务资格暂停（虚构），不可现场更正");
+
+        // ---------- 错装补救：A（康宁医院）指定的合格中转点（接收许可/类别/容量均为虚构） ----------
+        db.insert("""
+                INSERT INTO transfer_points(code,name,designated_by_org_id,permit_no,permit_status,
+                  category_codes,capacity_kg,used_kg)
+                VALUES (?,?,?,?,'VALID',?::jsonb,500,120)
+                """, "ZD-KN01", "康宁医院指定城北医废中转点（虚构）", h2, "ZJ-XK-2026-K01",
+                "[\"FW-INF\",\"FW-INJ\",\"FW-PAT\"]");
+        // 许可已暂停的中转点（负向演示：不能转入）
+        db.insert("""
+                INSERT INTO transfer_points(code,name,designated_by_org_id,permit_no,permit_status,
+                  category_codes,capacity_kg,used_kg)
+                VALUES (?,?,?,?,'SUSPENDED',?::jsonb,500,0)
+                """, "ZD-OLD01", "旧中转点（接收许可暂停·虚构）", h2, "ZJ-XK-2024-K09",
+                "[\"FW-INF\"]");
+        // 容量不足的中转点（负向演示：容量校验）
+        db.insert("""
+                INSERT INTO transfer_points(code,name,designated_by_org_id,permit_no,permit_status,
+                  category_codes,capacity_kg,used_kg)
+                VALUES (?,?,?,?,'VALID',?::jsonb,1,1)
+                """, "ZD-FULL01", "已满中转点（剩余容量不足·虚构）", h2, "ZJ-XK-2026-K02",
+                "[\"FW-INF\",\"FW-INJ\"]");
     }
 
     private void scale(String code, String name, String location, String reading) {

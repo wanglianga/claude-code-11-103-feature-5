@@ -100,7 +100,22 @@ export const BOX_STATUS = {
   AT_PLANT: { label: '已到厂', type: 'primary' },
   PLANT_PENDING_CHECK: { label: '厂内待核', type: 'danger' },
   PLANT_RECEIVED: { label: '厂已签收', type: 'success' },
+  MISLOAD_FROZEN: { label: '错装案件冻结中', type: 'danger' },
   PENDING_CLEANING: { label: '待清洁区', type: 'info' }
+}
+
+export const MISLOAD_STATUS = {
+  OPEN: { label: '建案待补证', type: 'warning' },
+  AWAITING_EVIDENCE: { label: '待四方补证', type: 'warning' },
+  VERIFIED: { label: '已核实·待选补救', type: 'primary' },
+  APPROVAL_PENDING: { label: '待四方批准', type: 'warning' },
+  APPROVED: { label: '四方已批准', type: 'primary' },
+  FROZEN: { label: '证据不足·冻结', type: 'danger' },
+  REHANDED: { label: '已转运重交', type: 'success' },
+  CORRECTED: { label: '已厂内更正·待再接收', type: 'success' },
+  CLOSED: { label: '已结清', type: 'info' },
+  INCIDENT_DOCUMENTED: { label: '事故文书纠正', type: 'danger' },
+  CANCELLED: { label: '已撤销', type: 'info' }
 }
 
 export const WEIGHT_STATUS = {

@@ -5,7 +5,7 @@ import { runVerification } from '../frontend/src/verify/scenarios.mjs'
 
 const base = process.argv[2] || process.env.BASE_URL || 'http://127.0.0.1:8080'
 
-console.log(`\n医疗废物收运交接 · 六场景端到端验收`)
+console.log(`\n医疗废物收运交接 · 端到端验收（收运/重量/回执 8 组 + 错装补救 4 组）`)
 console.log(`目标 API：${base}\n`)
 
 const result = await runVerification({ baseUrl: base })
@@ -31,5 +31,5 @@ if (summary.failed > 0) {
   console.log(`\nALL_DONE: false（${summary.failed} 个场景 / ${summary.checkFailed} 项断言失败）`)
   process.exit(1)
 }
-console.log('\nALL_DONE: true（六场景及附加核对全部通过）')
+console.log('\nALL_DONE: true（全部场景及附加核对通过）')
 process.exit(0)

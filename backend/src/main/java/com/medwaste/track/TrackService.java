@@ -4,6 +4,7 @@ import com.medwaste.common.ApiException;
 import com.medwaste.common.Db;
 import com.medwaste.common.Views;
 import com.medwaste.discrepancy.DiscrepancyService;
+import com.medwaste.misload.MisloadService;
 import org.springframework.stereotype.Service;
 
 import java.util.*;
@@ -16,17 +17,20 @@ import java.util.*;
 public class TrackService {
     private final Db db;
     private final DiscrepancyService discrepancyService;
+    private final MisloadService misloadService;
 
-    public TrackService(Db db, DiscrepancyService discrepancyService) {
+    public TrackService(Db db, DiscrepancyService discrepancyService, MisloadService misloadService) {
         this.db = db;
         this.discrepancyService = discrepancyService;
+        this.misloadService = misloadService;
     }
 
     private static final Map<String, String> PARTY_LABEL = Map.of(
             "HOSPITAL", "医院（交接员）",
             "TRANSPORTER", "收运方（收运员/车辆）",
             "PLANT", "处置厂",
-            "CLEANING", "院内待清洁区");
+            "CLEANING", "院内待清洁区",
+            "TRANSFER_POINT", "A 指定合格中转点");
 
     private static final Map<String, String> BOX_STATUS_LABEL = Map.ofEntries(
             Map.entry("AVAILABLE_CLEAN", "清洁可用箱"),
@@ -36,6 +40,7 @@ public class TrackService {
             Map.entry("AT_PLANT", "已到厂"),
             Map.entry("PLANT_PENDING_CHECK", "厂内待核（差异未结）"),
             Map.entry("PLANT_RECEIVED", "处置厂已签收"),
+            Map.entry("MISLOAD_FROZEN", "错装案件冻结中（停止处置）"),
             Map.entry("PENDING_CLEANING", "空箱待清洁区"));
 
     private static final Map<String, String> MANIFEST_STATUS_LABEL = Map.ofEntries(
@@ -84,6 +89,12 @@ public class TrackService {
             Map<String, Object> r = trackManifest(mcs.get(0));
             r.put("receipt", rc);
             r.put("batch", b);
+            return r;
+        }
+        if (db.maybeOne("SELECT id FROM misload_cases WHERE code=?", code).isPresent()) {
+            Map<String, Object> mc = Views.of(db.one("SELECT * FROM misload_cases WHERE code=?", code));
+            Map<String, Object> r = trackBox((String) mc.get("boxCode"), null);
+            r.put("misloadCaseCode", code);
             return r;
         }
         throw ApiException.notFound("CODE_NOT_FOUND", "未找到与 " + code + " 相关的包件/单据");
@@ -144,6 +155,24 @@ public class TrackService {
         discs.removeIf(d -> !"OPEN".equals(d.get("status")));
         r.put("openDiscrepancies", discs);
 
+        // 错装归属核实与补救案件（原交接保留，案件引用更正）
+        List<Map<String, Object>> misloadCases = Views.list(db.list("""
+                SELECT mc.code, mc.status, mc.composition, mc.remedy_type, mc.title,
+                       mc.bag_seal_codes, mc.evidence_sufficient, mc.seal_intact,
+                       mc.created_at, oa.name AS claimed_org_name, ob.name AS listed_org_name
+                FROM misload_cases mc
+                JOIN orgs oa ON oa.id=mc.claimed_org_id
+                JOIN orgs ob ON ob.id=mc.listed_org_id
+                WHERE mc.box_code=? ORDER BY mc.id DESC
+                """, boxCode));
+        r.put("misloadCases", misloadCases);
+        if (!misloadCases.isEmpty()) {
+            Map<String, Object> latest = misloadCases.get(0);
+            r.put("misloadCaseCode", latest.get("code"));
+            r.put("misloadFrozen", "MISLOAD_FROZEN".equals(box.get("status")));
+            r.put("nextSteps", misloadSteps(latest, "MISLOAD_FROZEN".equals(box.get("status"))));
+        }
+
         List<Map<String, Object>> timeline = Views.list(db.list(
                 "SELECT * FROM custody_events WHERE target_code=? ORDER BY id", boxCode));
         r.put("timeline", timeline);
@@ -156,11 +185,56 @@ public class TrackService {
             Map<String, Object> full = trackManifest(mc);
             r.put("manifestStatus", full.get("status"));
             r.put("manifestStatusLabel", full.get("statusLabel"));
-            r.put("nextSteps", full.get("nextSteps"));
-        } else {
+            // 错装案件进行中时，案件办理步骤优先于普通交接单步骤展示
+            if (misloadCases.isEmpty()) r.put("nextSteps", full.get("nextSteps"));
+        } else if (misloadCases.isEmpty()) {
             r.put("nextSteps", boxSteps((String) box.get("status")));
         }
         return r;
+    }
+
+    private List<Map<String, Object>> misloadSteps(Map<String, Object> mc, boolean frozen) {
+        List<Map<String, Object>> steps = new ArrayList<>();
+        String st = (String) mc.get("status");
+        steps.add(step("PLANT", "处置厂核实员", "MISLOAD_CASE",
+                "错装案件 " + mc.get("code") + " 办理中（" + st + "）", true, null));
+        if (frozen) {
+            steps.add(step("PUBLIC", "规则", "MISLOAD_FREEZE",
+                    "证据核实与补救完成前冻结后续处置，不凭机构重量接近自动认领", false, "包件冻结中"));
+        }
+        if (List.of("OPEN", "AWAITING_EVIDENCE", "FROZEN").contains(st)) {
+            steps.add(step("HOSPITAL", "A/B 医院", "MISLOAD_EVIDENCE",
+                    "A、B 分别提交本方原交接、封口照片与来源材料", true, null));
+            steps.add(step("TRANSPORTER", "承运方", "MISLOAD_TRANSPORT_EVIDENCE",
+                    "承运方提交历史运送说明与交接凭证", true, null));
+            steps.add(step("PLANT", "处置厂核实员", "MISLOAD_VERIFY",
+                    "四方证据齐备后核实实际袋码-机构关系；证据不足继续冻结", true, null));
+        }
+        if ("VERIFIED".equals(st)) {
+            steps.add(step("PLANT", "处置厂核实员", "MISLOAD_CHOOSE_REMEDY",
+                    "核实通过：选择原封转运重交（两段运输）或厂内责任更正（不搬实物）", true, null));
+        }
+        if ("APPROVAL_PENDING".equals(st) || "APPROVED".equals(st)) {
+            steps.add(step("HOSPITAL", "三方+承运", "MISLOAD_APPROVAL",
+                    "A、B、处置厂三方批准；承运方另确认历史运送说明", true, null));
+        }
+        if ("APPROVED".equals(st)) {
+            steps.add(step("PLANT", "处置厂/承运方", "MISLOAD_EXECUTE",
+                    "批准齐备，按选定方式执行转运离厂或厂内更正", true, null));
+        }
+        if ("CORRECTED".equals(st)) {
+            steps.add(step("PLANT", "处置厂", "MISLOAD_REACCEPT",
+                    "厂内更正已换发委托，办理工厂再接收并解冻", true, null));
+        }
+        if ("REHANDED".equals(st)) {
+            steps.add(step("PLANT", "处置厂", "MISLOAD_CLOSE",
+                    "中转点已原封重交，核对重交单后结清案件", true, null));
+        }
+        if ("INCIDENT_DOCUMENTED".equals(st)) {
+            steps.add(step("PLANT", "处置厂", "MISLOAD_INCIDENT_CLOSE",
+                    "已处置错误只能事故文书纠正，完成文书后结清", true, null));
+        }
+        return steps;
     }
 
     private Map<String, Object> trackManifest(String code) {

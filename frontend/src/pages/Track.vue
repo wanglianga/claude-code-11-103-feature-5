@@ -127,6 +127,21 @@
             <el-alert v-for="t in data.openReviewTasks" :key="t.code" type="error" :closable="false"
               :title="`${t.code} · ${t.taskType==='RECEIPT_LOST'?'回执丢失复核':'回执撤回复核'}`" :description="t.reason" style="margin-bottom:8px" />
           </el-card>
+          <el-card v-if="(data.misloadCases||[]).length" shadow="never" style="margin-bottom:14px">
+            <template #header>
+              <div style="display:flex;justify-content:space-between;align-items:center">
+                <b>错装归属核实案件（{{ data.misloadCases.length }}）</b>
+                <el-button text type="primary" @click="$router.push('/misload')">错装补救中心</el-button>
+              </div>
+            </template>
+            <div v-for="c in data.misloadCases" :key="c.code" class="disc">
+              <el-tag :type="c.status==='CLOSED'?'info':'danger'" size="small">{{ misloadStatus(c.status) }}</el-tag>
+              <el-tag v-if="data.misloadFrozen" type="danger" size="small" style="margin-left:6px">包件冻结</el-tag>
+              <div style="font-weight:600;margin:5px 0">{{ c.code }} · {{ c.title }}</div>
+              <div class="muted">来源 {{ c.claimedOrgName }} 误挂于 {{ c.listedOrgName }}；补救方式 {{ c.remedyType || '待选择' }}</div>
+              <div class="mono muted" style="margin-top:4px">袋码 {{ (c.bagSealCodes||[]).join('，') }}</div>
+            </div>
+          </el-card>
         </el-col>
       </el-row>
     </template>
@@ -153,7 +168,7 @@
 <script setup>
 import { ref, onMounted } from 'vue'
 import { useRoute } from 'vue-router'
-import { api, fmtTime, yuan, MANIFEST_STATUS, BOX_STATUS } from '../api.js'
+import { api, fmtTime, yuan, MANIFEST_STATUS, BOX_STATUS, MISLOAD_STATUS } from '../api.js'
 
 const route = useRoute()
 const code = ref(route.query.code || 'FD-SEAL-0001')
@@ -178,7 +193,6 @@ onMounted(() => { search(); loadOpen() })
 function statusType(s) { return MANIFEST_STATUS[s]?.type || BOX_STATUS[s]?.type || 'info' }
 function boxLabel(s) { return BOX_STATUS[s]?.label || s }
 function boxTag(s) { return BOX_STATUS[s]?.type || 'info' }
-function party(p) { return { HOSPITAL: '医院', TRANSPORTER: '收运方', PLANT: '处置厂', CLEANING: '待清洁区' }[p] || p }
 function roleTag(r) { return { HOSPITAL: 'success', TRANSPORTER: 'primary', PLANT: 'warning', PUBLIC: 'danger' }[r] || 'info' }
 function basisLabel(b) {
   return { BOX_DIRECT: '逐箱证据', PALLET_COMBINED: '合托总量', MIXED: '混合', PLANT_ADJUSTED: '补称后实测', NONE: '暂无重量' }[b] || b
@@ -187,6 +201,8 @@ function mandateLabel(s) { return { ACTIVE: '处置进行中', COMPLETED: '已�
 function discType(t) {
   return { WEIGHT_MISMATCH: '重量差异', MISSING_BOX: '缺箱/清单不符', DUPLICATE_BAG: '袋码重复', SEAL_BROKEN: '封条异常', QUALIFICATION_INVALID: '资质异常' }[t] || t
 }
+function misloadStatus(s) { return MISLOAD_STATUS[s]?.label || s }
+function party(p) { return { HOSPITAL: '医院', TRANSPORTER: '收运方', PLANT: '处置厂', CLEANING: '待清洁区', TRANSFER_POINT: 'A指定中转点' }[p] || p }
 function actionLabel(a) {
   return {
     BOX_REGISTERED: '登记箱', ROUND_STARTED: '开始封装轮次', BOX_SEALED: '封箱',
@@ -196,7 +212,11 @@ function actionLabel(a) {
     PLANT_SIGNED: '处置厂签收', EMPTY_RETURNED: '空箱取回至待清洁区',
     CLEANING_DONE: '清洁完成可复用', MANIFEST_CANCELLED: '交接单取消',
     DISPOSAL_PERFORMED: '模拟器完成处置', RECEIPT_ISSUED: '处置回执签发',
-    RECEIPT_LOST: '处置回执丢失', RECEIPT_WITHDRAWN: '处置回执撤回'
+    RECEIPT_LOST: '处置回执丢失', RECEIPT_WITHDRAWN: '处置回执撤回',
+    MISLOAD_FROZEN: '错装案件建案·冻结', MISLOAD_VERIFY_FROZEN: '证据不足·保持冻结',
+    MISLOAD_TRANSIT_OUT: '原封转运离厂（第一段）', MISLOAD_REHANDED: '中转点原封重交（第二段）',
+    MISLOAD_CORRECTED: '厂内责任更正', MISLOAD_REACCEPTED: '更正后工厂再接收',
+    MISLOAD_INCIDENT: '事故与文书纠正', MANDATE_CORRECTION_REFERENCED: '原交接被更正案件引用'
   }[a] || a
 }
 </script>

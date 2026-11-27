@@ -7,6 +7,7 @@ import com.medwaste.common.Db;
 import com.medwaste.common.Views;
 import com.medwaste.custody.CustodyService;
 import com.medwaste.discrepancy.DiscrepancyService;
+import com.medwaste.misload.MisloadService;
 import com.medwaste.weight.WeightService;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -21,13 +22,16 @@ public class ManifestService {
     private final CustodyService custody;
     private final DiscrepancyService discrepancies;
     private final WeightService weights;
+    private final MisloadService misload;
 
     public ManifestService(Db db, CustodyService custody,
-                           DiscrepancyService discrepancies, WeightService weights) {
+                           DiscrepancyService discrepancies, WeightService weights,
+                           MisloadService misload) {
         this.db = db;
         this.custody = custody;
         this.discrepancies = discrepancies;
         this.weights = weights;
+        this.misload = misload;
     }
 
     // ---------------- 视图 ----------------
@@ -451,6 +455,8 @@ public class ManifestService {
         if (!Boolean.TRUE.equals(m.get("qual_ok")) || !Boolean.TRUE.equals(m.get("seal_ok"))) {
             throw ApiException.conflict("CHECKS_INCOMPLETE", "资质与封条核验必须通过才能签收");
         }
+        // 错装案件冻结中的包件停止新的签收/处置动作
+        misload.assertNoFrozenBoxesForManifest(id);
         String receiptCode = Codes.next("QS");
         BigDecimal total = m.get("total_recognized_net_kg") == null ? null
                 : WeightService.bd(m.get("total_recognized_net_kg"));

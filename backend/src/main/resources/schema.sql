@@ -340,3 +340,165 @@ CREATE TABLE IF NOT EXISTS box_returns (
   by_name              VARCHAR(60),
   created_at           TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- ======================================================================
+-- 错装归属核实与补救案件（处置厂未开包发现包件误挂其他医院联单）
+-- 全部规则均为随题虚构；原交接不删除、只追加引用与责任更正。
+-- ======================================================================
+
+-- A 指定的合格中转点（随题资料：接收许可、类别适配、容量）
+CREATE TABLE IF NOT EXISTS transfer_points (
+  id                   BIGSERIAL PRIMARY KEY,
+  code                 VARCHAR(40) UNIQUE NOT NULL,
+  name                 VARCHAR(120) NOT NULL,
+  designated_by_org_id BIGINT NOT NULL REFERENCES orgs(id),  -- 指定方（来源医院 A）
+  permit_no            VARCHAR(60) NOT NULL,                 -- 接收许可（虚构）
+  permit_status        VARCHAR(20) NOT NULL DEFAULT 'VALID', -- VALID / SUSPENDED / REVOKED
+  category_codes       JSONB NOT NULL DEFAULT '[]'::jsonb,   -- 适配类别
+  capacity_kg          NUMERIC(12,3) NOT NULL,               -- 总容量（虚构）
+  used_kg              NUMERIC(12,3) NOT NULL DEFAULT 0,     -- 已占用容量
+  created_at           TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 处置厂对各类别的服务资格（厂内更正前置条件；无资格厂不能现场更正）
+CREATE TABLE IF NOT EXISTS plant_category_qual (
+  id                   BIGSERIAL PRIMARY KEY,
+  plant_org_id         BIGINT NOT NULL REFERENCES orgs(id),
+  category_code        VARCHAR(40) NOT NULL,
+  status               VARCHAR(20) NOT NULL DEFAULT 'VALID', -- VALID / SUSPENDED
+  note                 VARCHAR(200),
+  UNIQUE(plant_org_id, category_code)
+);
+
+-- 错装补救案件
+CREATE TABLE IF NOT EXISTS misload_cases (
+  id                   BIGSERIAL PRIMARY KEY,
+  code                 VARCHAR(40) UNIQUE NOT NULL,         -- ML-xxxxxxxx
+  status               VARCHAR(30) NOT NULL DEFAULT 'OPEN', -- OPEN / AWAITING_EVIDENCE / VERIFIED / APPROVAL_PENDING /
+                                                            -- APPROVED / FROZEN / REHANDED / CORRECTED /
+                                                            -- CLOSED / INCIDENT_DOCUMENTED / CANCELLED
+  box_code             VARCHAR(40) NOT NULL,                -- 发现错装的箱（未开包）
+  box_round_id         BIGINT,
+  manifest_id          BIGINT REFERENCES manifests(id),     -- 原 B 联单
+  manifest_code        VARCHAR(40),
+  claimed_org_id       BIGINT NOT NULL REFERENCES orgs(id), -- 实际来源主张机构 A
+  listed_org_id        BIGINT NOT NULL REFERENCES orgs(id), -- 联单登记机构 B
+  transporter_org_id   BIGINT REFERENCES orgs(id),
+  plant_org_id         BIGINT REFERENCES orgs(id),
+  bag_seal_codes       JSONB NOT NULL DEFAULT '[]'::jsonb,  -- 核实确认的实际袋码（只接管这些袋）
+  bag_org_map          JSONB NOT NULL DEFAULT '[]'::jsonb,  -- [{sealCode,orgCode,categoryCode,sourceConfirmed,conflict}]
+  composition          VARCHAR(20) NOT NULL DEFAULT 'SINGLE_A', -- SINGLE_A / MIXED_A_B / CONFLICT / UNKNOWN
+  title                VARCHAR(200) NOT NULL DEFAULT '',
+  description          VARCHAR(600),
+  seal_intact          BOOLEAN,                             -- 核实封口是否完整
+  evidence_sufficient  BOOLEAN,                             -- 证据是否足以确认实际袋码-机构关系
+  verification_note    VARCHAR(600),
+  verified_by_name     VARCHAR(60),
+  verified_at          TIMESTAMPTZ,
+  remedy_type          VARCHAR(20),                         -- TRANSFER_REHAND / ON_SITE_CORRECTION / INCIDENT_ONLY
+  transfer_point_id    BIGINT REFERENCES transfer_points(id),
+  transfer_point_code  VARCHAR(40),
+  -- 厂内更正责任口径（三方分别确认的内容）
+  current_mandate_note VARCHAR(400),   -- A 确认当前委托
+  released_scope_note  VARCHAR(400),   -- B 确认被解除的责任范围
+  plant_custody_note   VARCHAR(400),   -- 工厂确认厂内保管
+  transport_history_note VARCHAR(400), -- 承运方确认历史运送说明
+  new_mandate_code     VARCHAR(40),    -- 换发的领取依据/新委托号
+  rehandover_code      VARCHAR(40),    -- 转运重交单号 RH-…
+  closure_note         VARCHAR(600),
+  closed_by_name       VARCHAR(60),
+  closed_at            TIMESTAMPTZ,
+  created_by_name      VARCHAR(60),
+  created_at           TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_misload_status ON misload_cases(status);
+CREATE INDEX IF NOT EXISTS idx_misload_box ON misload_cases(box_code);
+
+-- 分方证据：A、B、承运方、处置厂各自保存自己的原交接/封口照片/来源材料（互不覆盖）
+CREATE TABLE IF NOT EXISTS misload_evidences (
+  id                   BIGSERIAL PRIMARY KEY,
+  case_id              BIGINT NOT NULL REFERENCES misload_cases(id) ON DELETE CASCADE,
+  code                 VARCHAR(40) UNIQUE NOT NULL,         -- EV-xxxxxxxx
+  owner_party          VARCHAR(20) NOT NULL,                -- HOSPITAL_A / HOSPITAL_B / TRANSPORTER / PLANT
+  owner_org_id         BIGINT REFERENCES orgs(id),
+  evidence_type        VARCHAR(30) NOT NULL,                -- ORIGINAL_HANDOVER / SEAL_PHOTO / SOURCE_DOC / SEAL_PHOTO_REPLACEMENT / OTHER
+  title                VARCHAR(200) NOT NULL,
+  file_ref             VARCHAR(200),                        -- 虚构文件标识（不上传二进制）
+  content_note         VARCHAR(600),
+  status               VARCHAR(20) NOT NULL DEFAULT 'SUBMITTED', -- SUBMITTED / SUPERSEDED / REVOKED
+  supersedes_id        BIGINT REFERENCES misload_evidences(id),
+  submitted_by_name    VARCHAR(60),
+  created_at           TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_ev_case ON misload_evidences(case_id);
+
+-- 三方/四方批准与签署（含承运方历史运送说明）
+CREATE TABLE IF NOT EXISTS misload_approvals (
+  id                   BIGSERIAL PRIMARY KEY,
+  case_id              BIGINT NOT NULL REFERENCES misload_cases(id) ON DELETE CASCADE,
+  party                VARCHAR(20) NOT NULL,                -- HOSPITAL_A / HOSPITAL_B / TRANSPORTER / PLANT
+  org_id               BIGINT REFERENCES orgs(id),
+  action               VARCHAR(20) NOT NULL DEFAULT 'APPROVE', -- APPROVE / WITHDRAW
+  scope_note           VARCHAR(400),
+  signer_name          VARCHAR(60),
+  signed_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE(case_id, party)
+);
+
+-- 补救动作留痕：转运重交、厂内更正、事故文书、冻结/解冻
+CREATE TABLE IF NOT EXISTS misload_actions (
+  id                   BIGSERIAL PRIMARY KEY,
+  case_id              BIGINT NOT NULL REFERENCES misload_cases(id) ON DELETE CASCADE,
+  action               VARCHAR(40) NOT NULL,
+  detail               VARCHAR(600),
+  actor_name           VARCHAR(60),
+  created_at           TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_act_case ON misload_actions(case_id);
+
+-- 厂内更正后按袋码换发的新委托/领取依据（A 的新委托只接管对应袋码）
+CREATE TABLE IF NOT EXISTS misload_mandate_reissues (
+  id                   BIGSERIAL PRIMARY KEY,
+  code                 VARCHAR(40) UNIQUE NOT NULL,         -- WR-xxxxxxxx
+  case_id              BIGINT NOT NULL REFERENCES misload_cases(id),
+  case_code            VARCHAR(40) NOT NULL,
+  hospital_org_id      BIGINT NOT NULL REFERENCES orgs(id), -- 新委托机构 A
+  bag_seal_codes       JSONB NOT NULL DEFAULT '[]'::jsonb,  -- 仅覆盖这些袋码
+  old_manifest_code    VARCHAR(40),
+  status               VARCHAR(20) NOT NULL DEFAULT 'ACTIVE', -- ACTIVE / COMPLETED / REVOKED
+  note                 VARCHAR(400),
+  issued_by_name       VARCHAR(60),
+  created_at           TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 转运重交单：原封转往 A 指定中转点的物理移动（两段运输留痕）
+CREATE TABLE IF NOT EXISTS misload_rehandovers (
+  id                   BIGSERIAL PRIMARY KEY,
+  code                 VARCHAR(40) UNIQUE NOT NULL,         -- RH-xxxxxxxx
+  case_id              BIGINT NOT NULL REFERENCES misload_cases(id),
+  case_code            VARCHAR(40) NOT NULL,
+  transfer_point_id    BIGINT NOT NULL REFERENCES transfer_points(id),
+  transfer_point_code  VARCHAR(40) NOT NULL,
+  bag_seal_codes       JSONB NOT NULL DEFAULT '[]'::jsonb,
+  status               VARCHAR(20) NOT NULL DEFAULT 'CREATED', -- CREATED / IN_TRANSIT / RECEIVED
+  leave_plant_at       TIMESTAMPTZ,
+  arrive_point_at      TIMESTAMPTZ,
+  receiver_name        VARCHAR(60),
+  driver_name          VARCHAR(60),
+  return_receipt_code  VARCHAR(40),                         -- 旧司机重复退回回执号（演示拦截）
+  note                 VARCHAR(400),
+  created_at           TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 已入处置后发现归属错误：只能事故与文书纠正，不能生成原封转运成功
+CREATE TABLE IF NOT EXISTS misload_incidents (
+  id                   BIGSERIAL PRIMARY KEY,
+  code                 VARCHAR(40) UNIQUE NOT NULL,         -- SG-xxxxxxxx
+  case_id              BIGINT NOT NULL REFERENCES misload_cases(id),
+  case_code            VARCHAR(40) NOT NULL,
+  document_no          VARCHAR(60),
+  description          VARCHAR(600) NOT NULL,
+  responsible_note     VARCHAR(400),
+  handler_name         VARCHAR(60),
+  created_at           TIMESTAMPTZ NOT NULL DEFAULT now()
+);

@@ -7,6 +7,7 @@ import com.medwaste.common.Db;
 import com.medwaste.common.Jsonx;
 import com.medwaste.common.Views;
 import com.medwaste.custody.CustodyService;
+import com.medwaste.misload.MisloadService;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -21,10 +22,12 @@ import java.util.*;
 public class DisposalService {
     private final Db db;
     private final CustodyService custody;
+    private final MisloadService misload;
 
-    public DisposalService(Db db, CustodyService custody) {
+    public DisposalService(Db db, CustodyService custody, MisloadService misload) {
         this.db = db;
         this.custody = custody;
+        this.misload = misload;
     }
 
     public List<Map<String, Object>> batches() {
@@ -71,6 +74,8 @@ public class DisposalService {
             if (!"SIGNED".equals(m.get("status"))) {
                 throw ApiException.conflict("MANIFEST_NOT_SIGNED", "交接单 " + code + " 尚未签收，不能组批处置");
             }
+            // 错装冻结包件不得进入处置批次
+            misload.assertNoFrozenBoxesForManifest(((Number) m.get("id")).longValue());
             ids.add(((Number) m.get("id")).longValue());
         }
         String code = Codes.next("PC");

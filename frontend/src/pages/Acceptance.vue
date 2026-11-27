@@ -1,7 +1,7 @@
 <template>
   <div class="page">
-    <div class="page-title">六场景端到端验收自检</div>
-    <div class="page-sub">与命令行 <span class="mono">node verify/run.mjs</span> 共用同一份场景脚本，全部走真实 HTTP API 与 PostgreSQL 状态/事务。运行前会自动调用 <span class="mono">/api/dev/reset</span> 重建虚构基线。</div>
+    <div class="page-title">端到端验收自检（12 组场景）</div>
+    <div class="page-sub">与命令行 <span class="mono">node verify/run.mjs</span> 共用同一份场景脚本，全部走真实 HTTP API 与 PostgreSQL 状态/事务。运行前会自动调用 <span class="mono">/api/dev/reset</span> 重建虚构基线。含 8 组收运/重量/回执场景与 4 组错装归属核实补救场景。</div>
 
     <el-card shadow="never" style="margin-bottom:14px">
       <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap">
@@ -40,7 +40,7 @@
         </el-collapse-item>
       </el-collapse>
     </template>
-    <el-empty v-else description="点击按钮运行：两人收同一箱 / 合托缺一箱 / 到厂少2kg / 袋码跨箱重复 / 旧称量修订 / 处置回执丢失，外加两路净重20kg与空箱生命周期核对" />
+    <el-empty v-else description="点击按钮运行：两人收同一箱 / 合托缺一箱 / 到厂少2kg / 袋码跨箱重复 / 旧称量修订 / 处置回执丢失 / 两路净重 / 空箱生命周期，以及错装单一A来源厂内更正、原封转运重交、A-B混箱与材料矛盾、已处置事故与无资格厂四组补救场景" />
   </div>
 </template>
 

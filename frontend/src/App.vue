@@ -15,6 +15,7 @@
         <el-menu-item v-if="can('TRANSPORTER')" index="/transport"><el-icon><Van /></el-icon>收运端</el-menu-item>
         <el-menu-item v-if="can('PLANT')" index="/plant"><el-icon><SetUp /></el-icon>处置厂端</el-menu-item>
         <el-menu-item index="/discrepancies"><el-icon><Warning /></el-icon>差异中心</el-menu-item>
+        <el-menu-item index="/misload"><el-icon><Connection /></el-icon>错装补救</el-menu-item>
         <el-menu-item index="/simulator"><el-icon><Cpu /></el-icon>模拟器</el-menu-item>
         <el-menu-item index="/acceptance"><el-icon><CircleCheck /></el-icon>验收自检</el-menu-item>
         <el-menu-item index="/orgs"><el-icon><Collection /></el-icon>虚构机构</el-menu-item>

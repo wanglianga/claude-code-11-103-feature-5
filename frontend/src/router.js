@@ -9,8 +9,9 @@ const routes = [
   { path: '/plant', component: () => import('./pages/Plant.vue'), meta: { roles: ['PLANT', 'ADMIN'], title: '处置厂工作台' } },
   { path: '/manifest/:code', component: () => import('./pages/ManifestDetail.vue'), meta: { title: '交接单详情' } },
   { path: '/discrepancies', component: () => import('./pages/Discrepancies.vue'), meta: { title: '差异中心' } },
+  { path: '/misload', component: () => import('./pages/Misload.vue'), meta: { title: '错装归属补救' } },
   { path: '/simulator', component: () => import('./pages/Simulator.vue'), meta: { title: '硬件/回执模拟器' } },
-  { path: '/acceptance', component: () => import('./pages/Acceptance.vue'), meta: { title: '六场景验收自检' } },
+  { path: '/acceptance', component: () => import('./pages/Acceptance.vue'), meta: { title: '验收自检（12场景）' } },
   { path: '/orgs', component: () => import('./pages/Orgs.vue'), meta: { title: '虚构机构与资质' } }
 ]
 
